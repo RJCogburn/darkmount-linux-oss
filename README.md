@@ -52,11 +52,11 @@ Tumbleweed, Arch and others of that age or newer (x86_64).
 |---|---|---|
 | Debian, Ubuntu, Mint, Pop!_OS | `darkmount-linux_<version>-1_amd64.deb` | `sudo apt install ./darkmount-linux_*.deb` |
 | Fedora, openSUSE, RHEL-like | `darkmount-linux-<version>-1.x86_64.rpm` | `sudo dnf install ./darkmount-linux-*.rpm` or `sudo zypper install ./darkmount-linux-*.rpm` |
-| Arch, Manjaro, EndeavourOS | AUR: `darkmount-linux` | `yay -S darkmount-linux` (`PKGBUILD` in `packaging/aur/`) |
+| Arch, Manjaro, EndeavourOS | `PKGBUILD` from [`packaging/aur/`](packaging/aur/PKGBUILD) (not on the AUR yet) | `curl -LO https://raw.githubusercontent.com/RJCogburn/darkmount-linux-oss/main/packaging/aur/PKGBUILD && makepkg -si` |
 | Any distribution, no install | `darkmount-linux-x86_64.AppImage` | `chmod +x` it and run it |
 | Any distribution, installed | `darkmount-linux-<version>-x86_64.tar.gz` | unpack, then `./install.sh` (for your user) or `./install.sh --system` |
 
-The .deb, .rpm and AUR packages install the udev rule; the `.tar.gz` installer asks
+The .deb, .rpm and Arch packages install the udev rule; the `.tar.gz` installer asks
 for your password to install it. With the AppImage, use **Grant access** in the app
 the first time.
 
