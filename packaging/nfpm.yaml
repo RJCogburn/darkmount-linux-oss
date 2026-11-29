@@ -1,6 +1,6 @@
 # .deb and .rpm packages (nfpm). Built by .github/workflows/release.yml after
 # `cargo build --release`; run from the repository root:
-#   VERSION=0.2.1 nfpm package -f packaging/nfpm.yaml -p deb -t dist/
+#   VERSION=0.2.2 nfpm package -f packaging/nfpm.yaml -p deb -t dist/
 name: darkmount-linux
 arch: amd64
 platform: linux
