@@ -368,6 +368,8 @@ fn poll_read(fd: i32, timeout: Duration) -> io::Result<bool> {
     Ok(r > 0)
 }
 
+pub use crate::wake::Wake;
+
 impl QLinkDevice {
     pub fn open(node: HidrawNode, client_type: ClientType, debug: bool) -> Result<Self> {
         let file = OpenOptions::new().read(true).write(true).open(&node.path).map_err(|e| {
@@ -505,6 +507,41 @@ impl QLinkDevice {
         }
     }
 
+    /// Sleep until a frame arrives, `wake` is signalled, or `timeout` passes, then
+    /// return a notification if one came in. Doesn't hold the device lock while
+    /// sleeping, so other users of this connection aren't held up.
+    pub fn wait_notification(&self, wake: &Wake, timeout: Duration) -> Result<Option<Frame>> {
+        let fd = {
+            let mut io = self.inner.io.lock().unwrap();
+            if let Some(f) = io.notifications.pop_front() {
+                return Ok(Some(f));
+            }
+            io.file.as_raw_fd()
+        };
+        let mut pfds = [libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
+                        wake.pollfd()];
+        let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+        // SAFETY: two valid pollfds for the duration of the call.
+        let r = unsafe { libc::poll(pfds.as_mut_ptr(), 2, ms) };
+        if r < 0 {
+            let e = io::Error::last_os_error();
+            return if e.kind() == io::ErrorKind::Interrupted { Ok(None) } else { Err(e.into()) };
+        }
+        if pfds[0].revents != 0 {
+            // readable, or hung up (unplugged): reading reports which
+            let mut io = self.inner.io.lock().unwrap();
+            if let Some(f) = io.notifications.pop_front() {
+                return Ok(Some(f));
+            }
+            if let Some(f) = self.read(&mut io, Duration::ZERO)? {
+                if f.is_notification() {
+                    return Ok(Some(f));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     // -- session ------------------------------------------------------------------
     pub fn open_session(&self, keepalive: bool) -> Result<Session> {
         let nonce = 10000 + SystemTime::now().duration_since(UNIX_EPOCH)
@@ -593,6 +630,7 @@ impl QLinkDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
 
     fn unhex(s: &str) -> Vec<u8> {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()

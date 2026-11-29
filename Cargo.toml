@@ -19,3 +19,8 @@ serde_json = { version = "1", features = ["preserve_order"] }
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# Local fix for an upstream bug: idle `blocking` pool threads (used by zbus) never
+# exit and wake every 500 ms. See patches/blocking/src/lib.rs (main_loop).
+[patch.crates-io]
+blocking = { path = "patches/blocking" }

@@ -14,3 +14,4 @@ pub mod paths;
 pub mod presence;
 pub mod service;
 pub mod udev;
+pub mod wake;

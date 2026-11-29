@@ -614,13 +614,18 @@ fn cmd_daemon(interval: u64, debug: bool) -> Res {
 fn daemon_session(interval: u64, debug: bool) -> Result<(), qlink::Error> {
     let kb = DarkMount::open(ClientType::QControl, debug)?;
     println!("keyboard connected");
+    // nothing signals it: the daemon only sleeps until a keyboard frame or a deadline
+    let idle = qlink::Wake::new()?;
     let mut last_sync: Option<Instant> = None;
-    let mut last_wall = SystemTime::now();
+    let mut last_seen = (SystemTime::now(), Instant::now());
     let mut yielded = false;
     loop {
-        let now = SystemTime::now();
-        let jumped = now.duration_since(last_wall).map_or(true, |d| d > Duration::from_secs(30));
-        last_wall = now;
+        // suspend/resume or a clock change: the wall clock moved further than the
+        // monotonic one (which stops while suspended)
+        let now = (SystemTime::now(), Instant::now());
+        let wall = now.0.duration_since(last_seen.0).unwrap_or(Duration::MAX);
+        let jumped = wall.abs_diff(now.1 - last_seen.1) > Duration::from_secs(30);
+        last_seen = now;
         // firmware >= 1.31 lets only the oldest session write: step aside while another
         // client talks to the keyboard, come back once it has been quiet for a while
         let quiet = kb.dev.foreign_seen().map_or(Duration::MAX, |t| t.elapsed());
@@ -635,7 +640,7 @@ fn daemon_session(interval: u64, debug: bool) -> Result<(), qlink::Error> {
             println!("resumed");
         }
         if yielded {
-            kb.dev.next_notification(Duration::from_secs(1))?;
+            kb.dev.wait_notification(&idle, Duration::from_secs(1))?;
             continue;
         }
         if jumped || last_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(interval)) {
@@ -647,7 +652,9 @@ fn daemon_session(interval: u64, debug: bool) -> Result<(), qlink::Error> {
             }
             last_sync = Some(Instant::now());
         }
-        let Some(f) = kb.dev.next_notification(Duration::from_secs(1))? else { continue };
+        // sleep until a frame arrives, the next sync, or at most 30 s (clock checks)
+        let until_sync = last_sync.map_or(Duration::ZERO, |t| Duration::from_secs(interval).saturating_sub(t.elapsed()));
+        let Some(f) = kb.dev.wait_notification(&idle, until_sync.min(Duration::from_secs(30)))? else { continue };
         if f.feature() != feature::BINDINGS || f.command() != bindings_notify::ACTION_FIRED {
             continue;
         }

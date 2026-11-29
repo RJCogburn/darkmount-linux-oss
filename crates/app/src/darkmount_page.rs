@@ -1,11 +1,12 @@
 //! Dark Mount page: keyboard connection (on a worker thread), the keyboard picture
 //! with its lighting preview, and the Illumination panel.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,7 @@ use darkmount_core::darkmount::device::{self, color_mode, effect, lighting_mode,
 use darkmount_core::darkmount::layout::{self, Layout, Mode, Side};
 use darkmount_core::darkmount::preview::{Preview, PreviewSettings};
 use darkmount_core::darkmount::qlink::ClientType;
+use darkmount_core::wake::Wake;
 use darkmount_core::darkmount::DarkMount;
 use darkmount_core::paths;
 use slint::{Color, ComponentHandle, Image, Model, ModelRc, SharedString, VecModel, Weak};
@@ -28,34 +30,60 @@ use darkmount_core::darkmount::firmware;
 type Job = Box<dyn FnOnce(&mut Option<DarkMount>) + Send>;
 
 /// Owns the keyboard session on its own thread; jobs run in order.
+///
+/// The thread sleeps until something happens: a queued job (which signals `wake`), a
+/// frame from the keyboard, or the next housekeeping moment — no polling.
 #[derive(Clone)]
 pub struct KbWorker {
     tx: Sender<Job>,
+    wake: Arc<Wake>,
 }
 
 impl KbWorker {
     pub fn new() -> KbWorker {
         let (tx, rx) = mpsc::channel::<Job>();
+        let wake = Arc::new(Wake::new().expect("eventfd"));
+        let w = wake.clone();
         thread::Builder::new()
             .name("darkmount".into())
             .spawn(move || {
                 let mut kb: Option<DarkMount> = None;
                 let mut idle = Idle::default();
                 loop {
-                    match rx.recv_timeout(Duration::from_millis(100)) {
-                        Ok(job) => job(&mut kb),
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    // with no session there's nothing to watch: block until a job comes
+                    let job = if kb.is_none() {
+                        match rx.recv() {
+                            Ok(j) => Some(j),
+                            Err(_) => break,
+                        }
+                    } else {
+                        match rx.try_recv() {
+                            Ok(j) => Some(j),
+                            Err(mpsc::TryRecvError::Empty) => None,
+                            Err(mpsc::TryRecvError::Disconnected) => break,
+                        }
+                    };
+                    if let Some(job) = job {
+                        // clear before running; a job queued after this re-signals
+                        w.clear();
+                        job(&mut kb);
+                        continue;
                     }
                     if let Some(k) = kb.as_mut() {
-                        if idle.run(k).is_err() {
+                        if idle.run(k, &w).is_err() {
                             kb = None; // unplugged or gone wrong: reconnect on the next job
                         }
                     }
                 }
             })
             .expect("thread starts");
-        KbWorker { tx }
+        KbWorker { tx, wake }
+    }
+
+    fn send(&self, job: Job) -> bool {
+        let ok = self.tx.send(job).is_ok();
+        self.wake.signal();
+        ok
     }
 
     /// Run `f` with an open keyboard (connecting first if needed); `done` gets the
@@ -84,7 +112,7 @@ impl KbWorker {
             }
             let _ = slint::invoke_from_event_loop(move || done(r));
         });
-        let _ = self.tx.send(job);
+        self.send(job);
     }
 
     /// Run `f` with the keyboard and wait for its result (for other threads, e.g. the
@@ -102,13 +130,15 @@ impl KbWorker {
             }
             let _ = tx.send(r.and_then(Result::ok));
         });
-        self.tx.send(job).ok()?;
+        if !self.send(job) {
+            return None;
+        }
         rx.recv_timeout(Duration::from_secs(8)).ok().flatten()
     }
 
     /// Close the session (e.g. the keyboard was unplugged).
     pub fn disconnect(&self) {
-        let _ = self.tx.send(Box::new(|kb: &mut Option<DarkMount>| *kb = None));
+        self.send(Box::new(|kb: &mut Option<DarkMount>| *kb = None));
     }
 }
 
@@ -117,31 +147,42 @@ impl KbWorker {
 #[derive(Default)]
 struct Idle {
     last_sync: Option<Instant>,
-    last_wall: Option<std::time::SystemTime>,
+    /// (wall clock, monotonic clock) at the last wake, to spot suspend or a clock change
+    last_seen: Option<(std::time::SystemTime, Instant)>,
 }
 
 const DOCK_SYNC_EVERY: Duration = Duration::from_secs(600);
+/// Longest sleep between housekeeping checks (clock jumps are noticed this fast).
+const IDLE_CHECK_EVERY: Duration = Duration::from_secs(30);
 
 impl Idle {
-    fn run(&mut self, kb: &mut DarkMount) -> Result<(), darkmount_core::darkmount::qlink::Error> {
+    /// Housekeeping, then sleep until a keyboard frame, a queued job (`wake`) or the
+    /// next check; handles at most one notification per call.
+    fn run(&mut self, kb: &mut DarkMount, wake: &Wake) -> Result<(), darkmount_core::darkmount::qlink::Error> {
         use darkmount_core::darkmount::device::bindings_notify;
         use darkmount_core::darkmount::qlink::feature;
-        // suspend/resume or a clock change: sync now
-        let now = std::time::SystemTime::now();
-        let jumped = self.last_wall.and_then(|w| now.duration_since(w).ok())
-            .is_some_and(|d| d > Duration::from_secs(30));
-        self.last_wall = Some(now);
+        // suspend/resume or a clock change: the wall clock moved further than the
+        // monotonic one (which stops while suspended)
+        let now = (std::time::SystemTime::now(), Instant::now());
+        let jumped = self.last_seen.is_some_and(|(w, m)| {
+            let wall = now.0.duration_since(w).unwrap_or(Duration::MAX);
+            wall.abs_diff(now.1 - m) > Duration::from_secs(30)
+        });
+        self.last_seen = Some(now);
         if jumped || self.last_sync.is_none_or(|t| t.elapsed() >= DOCK_SYNC_EVERY) {
             self.last_sync = Some(Instant::now());
             if kb.media_dock_state()?.0 {
                 kb.sync_media_dock_time()?;
             }
         }
-        while let Some(f) = kb.dev.next_notification(Duration::from_millis(20))? {
-            if f.feature() != feature::BINDINGS || f.command() != bindings_notify::ACTION_FIRED {
-                continue;
-            }
-            let Some(ev) = actions::parse_action_fired(f.data()) else { continue };
+        let until_sync = self.last_sync.map_or(Duration::ZERO, |t| DOCK_SYNC_EVERY.saturating_sub(t.elapsed()));
+        let wait = until_sync.min(IDLE_CHECK_EVERY);
+        let Some(f) = kb.dev.wait_notification(wake, wait)? else { return Ok(()) };
+        if f.feature() != feature::BINDINGS || f.command() != bindings_notify::ACTION_FIRED {
+            return Ok(());
+        }
+        let Some(ev) = actions::parse_action_fired(f.data()) else { return Ok(()) };
+        {
             let acts: BTreeMap<String, String> = actions::read_actions(&actions::config_path())
                 .into_iter().map(|(k, v)| (k.to_lowercase(), v)).collect();
             let launch = actions::decide(&ev, &acts);
@@ -250,6 +291,8 @@ pub struct DarkMountPage {
     keys: Rc<VecModel<KeyVisual>>,
     masks: Rc<VecModel<MaskVisual>>,
     anim: slint::Timer,
+    /// the animation timer is ticking slowly (window hidden or key panel showing)
+    anim_slow: Cell<bool>,
     apply: slint::Timer,
     /// (installed firmware, numpad and dock attached)
     installed: RefCell<(String, bool)>,
@@ -276,6 +319,7 @@ impl DarkMountPage {
             keys: Rc::new(VecModel::default()),
             masks: Rc::new(VecModel::default()),
             anim: slint::Timer::default(),
+            anim_slow: Cell::new(false),
             apply: slint::Timer::default(),
             installed: RefCell::new(("0.0.0".into(), false)),
         });
@@ -1203,22 +1247,37 @@ impl DarkMountPage {
         self.state.borrow_mut().preview.settings = settings;
         self.frame();
         if animated && !self.anim.running() {
-            let weak = Rc::downgrade(self);
-            self.anim.start(slint::TimerMode::Repeated, Duration::from_millis(40), move || {
-                if let Some(p) = weak.upgrade() {
-                    p.frame();
-                }
-            });
+            self.start_anim(false);
         } else if !animated {
             self.anim.stop();
         }
     }
 
+    /// Run the preview animation: 25 frames a second while it can be seen, and a
+    /// once-a-second check while the window is hidden (tray) or the key panel shows,
+    /// so a hidden app doesn't wake 25 times a second for nothing.
+    fn start_anim(self: &Rc<Self>, slow: bool) {
+        self.anim_slow.set(slow);
+        let weak = Rc::downgrade(self);
+        let every = Duration::from_millis(if slow { 1000 } else { 40 });
+        self.anim.start(slint::TimerMode::Repeated, every, move || {
+            let Some(p) = weak.upgrade() else { return };
+            let hidden = !p.can_animate();
+            if hidden != p.anim_slow.get() {
+                p.start_anim(hidden);
+            }
+            p.frame();
+        });
+    }
+
+    fn can_animate(&self) -> bool {
+        self.ui.upgrade().is_some_and(|ui| ui.window().is_visible() && ui.get_dm_panel() != 1)
+    }
+
     /// Color every key and glow mask for this moment.
     fn frame(&self) {
-        let Some(ui) = self.ui.upgrade() else { return };
         // nothing to animate while hidden in the tray or the key panel is showing
-        if !ui.window().is_visible() || ui.get_dm_panel() == 1 {
+        if !self.can_animate() {
             return;
         }
         let mut s = self.state.borrow_mut();
